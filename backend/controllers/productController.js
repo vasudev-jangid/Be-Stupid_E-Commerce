@@ -1,0 +1,338 @@
+import Product from "../models/productModel.js";
+import { v2 as cloudinary } from "cloudinary";
+import fs from "fs";
+
+const addProduct = async (req, res) => {
+  try {
+    const productData = req.body;
+
+    const product_images = req.files.product_images;
+
+    console.log(productData);
+
+    let productImageUrls = await Promise.all(
+      product_images.map(async (image) => {
+        let result = await cloudinary.uploader.upload(image.path, {
+          resource_type: "image",
+        });
+        return result.secure_url;
+      })
+    );
+
+    let alias = productData.name.split(" ").join("-").toLowerCase();
+    let suffix = 1;
+    let newAlias = alias;
+
+    // Check if alias already exists
+    while (await Product.findOne({ alias: newAlias })) {
+      newAlias = `${alias}-${suffix}`;
+      suffix++;
+    }
+
+    alias = newAlias;
+
+    const product_data = {
+      ...productData,
+      product_images: productImageUrls,
+      alias: alias,
+    };
+
+    const product = new Product(product_data);
+    await product.save();
+    return res.json({ success: true, product_data });
+  } catch (error) {
+    console.log(error);
+    return res.json({ success: false, message: error.message });
+  }
+};
+
+const removeProduct = async (req, res) => {
+  try {
+    const { id } = req.params;
+    const product = await Product.findByIdAndDelete(id);
+    return res.json({ success: true, message: "Product removed successfully" });
+  } catch (error) {
+    console.log(error);
+    return res.json({ success: false, message: error.message });
+  }
+};
+
+const editProduct = async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { name, tags, description, information, price, mrp, sizes, category, type, existingProductImages } =
+      req.body;
+
+    const product = await Product.findById(id);
+    if (!product) {
+      return res.status(404).json({ message: "Product not found" });
+    }
+
+    // ✅ Handle image removal
+    let updatedProductImages = [];
+
+    // Keep existing images that were not removed
+    if (existingProductImages) {
+      updatedProductImages = Array.isArray(existingProductImages)
+        ? existingProductImages
+        : [existingProductImages];
+    }
+
+    // ✅ Add new images
+    if (req.files && req.files.product_images) {
+      const productImagesFiles = req.files.product_images;
+
+      if (Array.isArray(productImagesFiles)) {
+        for (const file of productImagesFiles) {
+          const result = await cloudinary.uploader.upload(file.path);
+          updatedProductImages.push(result.secure_url);
+          fs.unlinkSync(file.path); // Remove temp file
+        }
+      } else {
+        const result = await cloudinary.uploader.upload(
+          productImagesFiles.path
+        );
+        updatedProductImages.push(result.secure_url);
+        fs.unlinkSync(productImagesFiles.path); // Remove temp file
+      }
+    }
+
+    // ✅ Update product in DB
+    const updatedProduct = await Product.findByIdAndUpdate(
+      id,
+      {
+        name,
+        tags,
+        sizes,
+        product_images: updatedProductImages,
+        description,
+        information,
+        price,
+        mrp,
+        category,
+        type,
+        updated_at: Date.now(),
+      },
+      { new: true, runValidators: true }
+    );
+
+    res.status(200).json({ success: true, message: "Product updated successfully", product: updatedProduct });
+  } catch (error) {
+    console.error("Edit Error:", error);
+    res.status(500).json({ message: "Failed to update product" });
+  }
+};
+
+const getAllProducts = async (req, res) => {
+  try {
+    const products = await Product.find({});
+    return res.json({ success: true, products });
+  } catch (error) {
+    console.log(error);
+    return res.json({ success: false, message: error.message });
+  }
+};
+
+const getSingleProduct = async (req, res) => {
+  try {
+    const productId = req.params.id;
+    const product = await Product.findById(productId);
+    return res.json({ success: true, product });
+  } catch (error) {
+    console.log(error);
+    return res.json({ success: false, message: error.message });
+  }
+};
+
+const getProductByAlias = async (req, res) => {
+  try {
+    const alias = req.params.alias;
+    const product = await Product.findOne({ alias: alias });
+    console.log("Product", product);
+    return res.json({ success: true, product });
+  } catch (error) {
+    console.log(error);
+    return res.json({ success: false, message: error.message });
+  }
+};
+
+const productSuggestions = async (req, res) => {
+  try {
+    console.log("suggestions");
+    const suggestions = await Product.find({}).limit(5);
+    return res.json({ success: true, suggestions });
+  } catch (error) {
+    console.log(error);
+    return res.json({ success: false, message: error.message });
+  }
+};
+
+const addReview = async (req, res) => {
+  try {
+    const { productId } = req.params;
+    const { user_id, comment, rating } = req.body;
+
+    if (!user_id || !comment || rating === undefined) {
+      return res.status(400).json({ message: "All fields are required." });
+    }
+
+    const product = await Product.findById(productId);
+    if (!product) {
+      return res.status(404).json({ message: "Product not found." });
+    }
+
+    const newReview = { user_id, comment, rating, status: "pending" };
+    product.reviews.push(newReview);
+
+    // Update product rating
+    const totalRating = product.reviews.reduce(
+      (acc, review) => acc + review.rating,
+      0
+    );
+    product.rating = totalRating / product.reviews.length;
+
+    await product.save();
+    res
+      .status(201)
+      .json({ message: "Review added successfully.", review: newReview });
+  } catch (error) {
+    res.status(500).json({ message: "Server error.", error: error.message });
+  }
+};
+
+const deleteReview = async (req, res) => {
+  try {
+    const { productId, reviewId } = req.params;
+
+    const product = await Product.findById(productId);
+    if (!product) {
+      return res.status(404).json({ message: "Product not found." });
+    }
+
+    const reviewIndex = product.reviews.findIndex(
+      (review) => review._id.toString() === reviewId
+    );
+    if (reviewIndex === -1) {
+      return res.status(404).json({ message: "Review not found." });
+    }
+
+    product.reviews.splice(reviewIndex, 1);
+
+    // Update product rating
+    if (product.reviews.length > 0) {
+      const totalRating = product.reviews.reduce(
+        (acc, review) => acc + review.rating,
+        0
+      );
+      product.rating = totalRating / product.reviews.length;
+    } else {
+      product.rating = 0;
+    }
+
+    await product.save();
+    res.status(200).json({ message: "Review deleted successfully." });
+  } catch (error) {
+    res.status(500).json({ message: "Server error.", error: error.message });
+  }
+};
+
+const changeReviewStatus = async (req, res) => {
+  try {
+    const { productId, reviewId } = req.params;
+    const { status } = req.body;
+
+    if (!["approved", "rejected"].includes(status)) {
+      return res.status(400).json({ message: "Invalid status." });
+    }
+
+    const product = await Product.findById(productId);
+    if (!product) {
+      return res.status(404).json({ message: "Product not found." });
+    }
+
+    const review = product.reviews.id(reviewId);
+    if (!review) {
+      return res.status(404).json({ message: "Review not found." });
+    }
+
+    review.status = status;
+    await product.save();
+    res
+      .status(200)
+      .json({ message: "Review status updated successfully.", review });
+  } catch (error) {
+    res.status(500).json({ message: "Server error.", error: error.message });
+  }
+};
+
+const getUserReviews = async (req, res) => {
+  try {
+    const { productId, userId } = req.params;
+
+    // Find the product by ID
+    const product = await Product.findById(productId);
+
+    if (!product) {
+      console.log("Product not found");
+      return res.json({ message: "Product not found" });
+    }
+
+    // Find the review of the specific user
+    const review = product.reviews.find((r) => r.user_id === userId);
+
+    if (!review) {
+      console.log("Review not found");
+      return res.json({ message: "Review not found", found: false });
+    }
+    console.log("Review found", review);
+    res.json({ review, found: true });
+  } catch (error) {
+    res.status(500).json({ message: "Server Error", error: error.message });
+  }
+};
+
+const getProductReviews = async (req, res) => {
+  try {
+    const { productId } = req.params;
+    const product = await Product.findById(productId);
+    if (!product) {
+      return res.status(404).json({ message: "Product not found." });
+    }
+    res.json({ success: true, reviews: product.reviews });
+  } catch (error) {
+    res.status(500).json({ message: "Server Error", error: error.message });
+  }
+};
+
+const getAllReviews = async (req, res) => {
+  try {
+    const products = await Product.find({}, "name reviews");
+    const allReviews = products.flatMap((product) =>
+      product.reviews.map((review) => ({
+        product_id: product._id,
+        product_name: product.name,
+        ...review.toObject(),
+      }))
+    );
+
+    res.json({ success: true, reviews: allReviews });
+  } catch (error) {
+    res.status(500).json({ message: "Server Error", error: error.message });
+  }
+};
+
+export {
+  addProduct,
+  removeProduct,
+  editProduct,
+  getAllProducts,
+  getSingleProduct,
+  getProductByAlias,
+  productSuggestions,
+  addReview,
+  deleteReview,
+  changeReviewStatus,
+  getUserReviews,
+  getProductReviews,
+  getAllReviews,
+};
